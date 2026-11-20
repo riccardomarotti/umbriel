@@ -3422,6 +3422,30 @@ namespace umbriel {
 
   // -: input
 
+  void Overview::cancelPointerInteraction() {
+    cancelNavigation();
+    if (m_spreadDragCard != nullptr) {
+      endSpreadDrag(nullptr);
+    }
+    if (m_dragCard != nullptr) {
+      endDrag(false);
+    }
+    clearMiddlePress();
+    m_pressCard = nullptr;
+    m_pressWorkspace = nullptr;
+    m_pressTab = nullptr;
+    m_stripPressWorkspace = nullptr;
+    m_spreadBackgroundPressed = false;
+    const bool repaint = m_closeHoverView != nullptr || m_closePressView != nullptr || m_spreadClosePressed;
+    m_closeHoverView = nullptr;
+    m_closePressView = nullptr;
+    m_spreadClosePressed = false;
+    m_server->cursor()->refreshInteractiveCursor();
+    if (repaint) {
+      applyProgress();
+    }
+  }
+
   bool Overview::handleButton(uint32_t button, bool pressed, double lx, double ly, uint32_t timeMsec) {
     if (m_spread) {
       return handleSpreadButton(button, pressed, lx, ly);

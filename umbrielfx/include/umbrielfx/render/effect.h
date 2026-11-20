@@ -228,6 +228,11 @@ void wlr_scene_output_set_effect_capture_policy(struct wlr_scene_output* output,
 void wlr_scene_output_set_screen_effect(
     struct wlr_scene_output* output, struct fx_effect_shader* shader, const struct fx_animation_parameters* parameters
 );
+// Draw the wlroots software cursor before the screen effect on this output.
+// The caller must force a software cursor while this option is enabled.
+void wlr_scene_output_set_screen_effect_transform_cursor(struct wlr_scene_output* output, bool enabled);
+// Whether the latest built display buffer contains screen-filtered pixels, including retained pixels.
+bool wlr_scene_output_screen_effect_rendered(const struct wlr_scene_output* output);
 void wlr_scene_output_set_cursor_effect(
     struct wlr_scene_output* output, struct fx_effect_shader* shader, const struct fx_animation_parameters* parameters,
     int radius
@@ -251,6 +256,10 @@ void wlr_scene_output_set_effect_pointer(struct wlr_scene_output* output, double
 // survives layout moves and mode changes. Captures follow the in-capture
 // policy. A factor <= 1 removes the zoom.
 void wlr_scene_output_set_zoom(struct wlr_scene_output* output, double factor, double u, double v);
+// Uses the alternate focus when the screen pass successfully transforms the software cursor.
+void wlr_scene_output_set_zoom_with_screen_focus(
+    struct wlr_scene_output* output, double factor, double u, double v, double screen_u, double screen_v
+);
 
 // Exist for tests/effects.c: damage the whole output, and acknowledge a built
 // state's damage the way a commit of its buffer does.

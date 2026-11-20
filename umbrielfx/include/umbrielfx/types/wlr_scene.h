@@ -432,6 +432,7 @@ struct wlr_scene_output {
     struct wlr_scene_buffer* direct_scanout_buffer;
     // A screen or cursor effect is set on this output.
     bool output_effects_configured;
+    bool screen_effect_rendered;
     float hdr_white_point[3];
     bool hdr_white_point_active;
     bool hdr_white_point_cursor_locked;

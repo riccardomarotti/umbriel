@@ -3482,12 +3482,28 @@ static bool test_output_effects(struct fixture* fixture) {
     ok &= fixture_read_pixel(fixture, state.buffer, 12, 12, captured)
         && check(captured[0] > 250 && captured[1] < 5, "the capture has no cursor effect");
   }
+  // The composed frame carries the screen pass, so mapped input may use it.
+  ok &= check(wlr_scene_output_screen_effect_rendered(scene_output), "a successful screen pass is flagged");
+  // A failed screen pass leaves the composed pixels plain even though the same shader is configured,
+  // so pointer hit testing must not apply an input mapping to them. Damage the whole output first:
+  // a frame that repaints nothing keeps the target's previous pixels and with them its flag.
+  wlr_scene_output_acknowledge_damage_for_test(scene_output, &state);
   wlr_output_state_finish(&state);
+  options.effect_capture_pending = false;
+  wlr_scene_output_damage_whole_for_test(scene_output);
+  fx_renderer_fail_target_copies_for_test(fixture->renderer, true);
+  wlr_output_state_init(&state);
+  ok &= check(
+      wlr_scene_output_build_state(scene_output, &state, &options) && state.buffer != NULL,
+      "renders a second display buffer"
+  );
+  fx_renderer_fail_target_copies_for_test(fixture->renderer, false);
+  ok &= check(!wlr_scene_output_screen_effect_rendered(scene_output), "a failed screen pass is not flagged");
   // Without a screen effect, motion damages only the old and new cursor squares.
   wlr_scene_output_set_screen_effect(scene_output, NULL, NULL);
-  options.effect_capture_pending = false;
   wlr_output_state_init(&state);
   ok &= check(wlr_scene_output_build_state(scene_output, &state, &options), "renders the cursor effect alone");
+  ok &= check(!wlr_scene_output_screen_effect_rendered(scene_output), "a cursor-only redraw is not screen-filtered");
   wlr_scene_output_acknowledge_damage_for_test(scene_output, &state);
   wlr_output_state_finish(&state);
   wlr_scene_output_set_effect_pointer(scene_output, 4, 4, true);

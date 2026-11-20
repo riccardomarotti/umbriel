@@ -116,7 +116,8 @@ namespace umbriel {
     double sy = 0;
     wlr_surface* surface = nullptr;
     LayerSurface* layer = nullptr;
-    View* view = m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy, &layer);
+    const auto mapped = mappedScenePosition();
+    View* view = mapped ? m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy, &layer) : nullptr;
 
     if (m_server->sessionLocked()) {
       m_server->seat()->notifyPointerModifiers();
@@ -131,11 +132,17 @@ namespace umbriel {
       return;
     }
 
-    const bool modHeld = (m_server->keyboardModifiers() & m_server->modKey()) != 0;
-    if (pressSsdFrame(timeMsec, button, modHeld, &view)) {
+    if (!mapped) {
+      // There is no source content under this pixel. Swallow the paired release as well.
+      m_swallowedButtons.push_back(button);
+      clearPointerFocus();
       return;
     }
-    if (pressTabBar(button, surface, view, layer)) {
+    const bool modHeld = (m_server->keyboardModifiers() & m_server->modKey()) != 0;
+    if (pressSsdFrame(timeMsec, button, modHeld, &view, mapped->first, mapped->second)) {
+      return;
+    }
+    if (pressTabBar(button, surface, view, layer, mapped->first, mapped->second)) {
       return;
     }
     if (modHeld && view != nullptr && pressModGrab(timeMsec, button, view)) {
@@ -226,7 +233,8 @@ namespace umbriel {
     if (press.view->ssdFrame() != nullptr) {
       press.view->ssdFrame()->setPressed(SsdFramePart::None);
     }
-    const auto hit = m_server->ssdFrameAt(m_cursor->x, m_cursor->y);
+    const auto mapped = mappedScenePosition();
+    const auto hit = mapped ? m_server->ssdFrameAt(mapped->first, mapped->second) : std::nullopt;
     if (hit
         && hit->view == press.view
         && hit->part == press.part
@@ -281,7 +289,12 @@ namespace umbriel {
     double sy = 0;
     wlr_surface* surface = nullptr;
     LayerSurface* layer = nullptr;
-    m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy, &layer);
+    const auto mapped = mappedScenePosition();
+    if (!mapped) {
+      overview->cancelPointerInteraction();
+      return true;
+    }
+    m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy, &layer);
     wlr_seat* seat = m_server->seat()->wlr();
     if (overviewPassthroughLayer(layer) && !overview->dragging()) {
       if (surface != nullptr) {
@@ -296,7 +309,7 @@ namespace umbriel {
       }
       return true;
     }
-    overview->handleButton(button, pressed, m_cursor->x, m_cursor->y, timeMsec);
+    overview->handleButton(button, pressed, mapped->first, mapped->second, timeMsec);
     return true;
   }
 
@@ -348,7 +361,7 @@ namespace umbriel {
     resetMode();
   }
 
-  bool Cursor::pressSsdFrame(uint32_t timeMsec, uint32_t button, bool modHeld, View** view) {
+  bool Cursor::pressSsdFrame(uint32_t timeMsec, uint32_t button, bool modHeld, View** view, double x, double y) {
     // Scene hit testing lets covered chrome stay covered by windows and panels. Mod+left and Mod+right on the frame
     // grab the window as they do on its content.
     if (m_server->exclusiveKeyboardLayer() != nullptr
@@ -357,7 +370,7 @@ namespace umbriel {
       return false;
     }
     const bool modGrab = modHeld && (button == BTN_LEFT || button == BTN_RIGHT);
-    const auto hit = m_server->ssdFrameAt(m_cursor->x, m_cursor->y);
+    const auto hit = m_server->ssdFrameAt(x, y);
     if (!hit) {
       return false;
     }
@@ -404,10 +417,10 @@ namespace umbriel {
     return true;
   }
 
-  bool Cursor::pressTabBar(uint32_t button, wlr_surface* surface, View* view, LayerSurface* layer) {
+  bool Cursor::pressTabBar(uint32_t button, wlr_surface* surface, View* view, LayerSurface* layer, double x, double y) {
     // A press on a tab bar is the compositor's: no client sees it or its release. The left button selects the tab and
     // holds it, so dragging it past the threshold pulls it out of its column like any tiled window.
-    const std::optional<TabHit> hit = tabBarHitAt(*m_server, m_cursor->x, m_cursor->y, surface, view, layer);
+    const std::optional<TabHit> hit = tabBarHitAt(*m_server, x, y, surface, view, layer);
     if (!hit) {
       return false;
     }

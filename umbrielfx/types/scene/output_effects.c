@@ -257,6 +257,19 @@ void wlr_scene_output_set_screen_effect(
   scene_output_damage_whole(output);
 }
 
+void wlr_scene_output_set_screen_effect_transform_cursor(struct wlr_scene_output* output, bool enabled) {
+  struct scene_output_effects* effects = scene_output_effects_get(output, false);
+  if (effects == NULL || effects->transform_software_cursor_with_screen == enabled) {
+    return;
+  }
+  effects->transform_software_cursor_with_screen = enabled;
+  scene_output_damage_whole(output);
+}
+
+bool wlr_scene_output_screen_effect_rendered(const struct wlr_scene_output* output) {
+  return output->screen_effect_rendered;
+}
+
 void wlr_scene_output_set_cursor_effect(
     struct wlr_scene_output* output, struct fx_effect_shader* shader, const struct fx_animation_parameters* parameters,
     int radius
@@ -305,6 +318,12 @@ static bool output_zoom_program(struct scene_output_effects* effects, struct wlr
 }
 
 void wlr_scene_output_set_zoom(struct wlr_scene_output* output, double factor, double u, double v) {
+  wlr_scene_output_set_zoom_with_screen_focus(output, factor, u, v, u, v);
+}
+
+void wlr_scene_output_set_zoom_with_screen_focus(
+    struct wlr_scene_output* output, double factor, double u, double v, double screen_u, double screen_v
+) {
   const bool active = factor > 1.0;
   struct scene_output_effects* effects = scene_output_effects_get(output, active);
   if (effects == NULL) {
@@ -313,7 +332,12 @@ void wlr_scene_output_set_zoom(struct wlr_scene_output* output, double factor, d
   if (!active) {
     factor = 0.0;
   }
-  if (effects->zoom_factor == factor && (!active || (effects->zoom_u == u && effects->zoom_v == v))) {
+  if (effects->zoom_factor == factor
+      && (!active
+          || (effects->zoom_u == u
+              && effects->zoom_v == v
+              && effects->zoom_screen_u == screen_u
+              && effects->zoom_screen_v == screen_v))) {
     return;
   }
   if (active && !output_zoom_program(effects, output->output->renderer)) {
@@ -323,6 +347,8 @@ void wlr_scene_output_set_zoom(struct wlr_scene_output* output, double factor, d
   effects->zoom_factor = factor;
   effects->zoom_u = u;
   effects->zoom_v = v;
+  effects->zoom_screen_u = screen_u;
+  effects->zoom_screen_v = screen_v;
   output_effects_update_configured(effects);
   scene_output_damage_whole(output);
 }
@@ -383,19 +409,19 @@ bool output_effects_active(const struct scene_output_effects* effects) {
 
 // Runs one output slot in place over `logical_box` of what the target holds.
 // Nothing runs when the damage misses the box, so feedback history carries over.
-static void render_output_effect(
+static bool render_output_effect(
     struct fx_effect_shader* shader, const struct fx_animation_parameters* parameters,
     struct fx_animation_history* history, const struct wlr_box* logical_box, const float* pointer,
     const struct fx_cursor_path* pointer_path, const struct render_data* data
 ) {
   struct fx_gles_render_pass* pass = fx_get_render_pass(data->render_pass);
   if (shader == NULL || shader->renderer != pass->buffer->renderer) {
-    return;
+    return false;
   }
   struct wlr_box box = *logical_box;
   transform_output_box(&box, data);
   if (!region_touches_box(&data->damage, &box)) {
-    return;
+    return false;
   }
   const struct fx_effect_composite composite = {
       .shader = shader,
@@ -413,20 +439,20 @@ static void render_output_effect(
       .pointer = pointer,
       .pointer_path = pointer_path,
   };
-  fx_render_pass_effect_in_place(pass, &composite);
+  return fx_render_pass_effect_in_place(pass, &composite);
 }
 
 // The screen slot, then the cursor slot over its result.
-void render_output_effects(struct scene_output_effects* effects, const struct render_data* data) {
+bool render_output_effects(struct scene_output_effects* effects, const struct render_data* data) {
   if (effects == NULL || (data->effect_capture && !data->include_capture_effects)) {
-    return;
+    return false;
   }
   const struct wlr_box whole = {.width = data->logical.width, .height = data->logical.height};
-  render_output_effect(
+  const bool screen_rendered = render_output_effect(
       effects->screen, &effects->screen_parameters, &effects->screen_history, &whole, NULL, NULL, data
   );
   if (effects->cursor == NULL || !effects->pointer_visible) {
-    return;
+    return screen_rendered;
   }
   const struct wlr_box box = output_effects_cursor_box(effects, data->logical.width, data->logical.height);
   const float pointer[2] = {
@@ -450,9 +476,10 @@ void render_output_effects(struct scene_output_effects* effects, const struct re
     }
   }
   render_output_effect(effects->cursor, &parameters, &effects->cursor_history, &box, pointer, &path, data);
+  return screen_rendered;
 }
 
-void render_output_zoom(struct scene_output_effects* effects, const struct render_data* data) {
+void render_output_zoom(struct scene_output_effects* effects, const struct render_data* data, bool cursor_transformed) {
   if (effects == NULL || effects->zoom_factor <= 1.0 || (data->effect_capture && !data->include_capture_effects)) {
     return;
   }
@@ -466,8 +493,8 @@ void render_output_zoom(struct scene_output_effects* effects, const struct rende
   if (zoom == NULL || whole.width <= 0 || whole.height <= 0) {
     return;
   }
-  zoom->floats[0] = (float)effects->zoom_u;
-  zoom->floats[1] = (float)effects->zoom_v;
+  zoom->floats[0] = (float)(cursor_transformed ? effects->zoom_screen_u : effects->zoom_u);
+  zoom->floats[1] = (float)(cursor_transformed ? effects->zoom_screen_v : effects->zoom_v);
   zoom->floats[2] = (float)effects->zoom_factor;
   render_output_effect(effects->zoom, &parameters, &effects->zoom_history, &whole, NULL, NULL, data);
 }

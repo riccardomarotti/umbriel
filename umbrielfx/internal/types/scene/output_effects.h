@@ -11,6 +11,7 @@ struct scene_output_effects {
   bool capture_was_pending;
   float audio[FX_AUDIO_VALUES];
   struct fx_effect_shader* screen;
+  bool transform_software_cursor_with_screen;
   struct fx_animation_parameters screen_parameters;
   struct fx_animation_history screen_history;
   struct fx_effect_shader* cursor;
@@ -30,6 +31,7 @@ struct scene_output_effects {
   struct fx_animation_history zoom_history;
   double zoom_factor;
   double zoom_u, zoom_v; // normalized over the output
+  double zoom_screen_u, zoom_screen_v;
 };
 
 struct scene_output_effects* scene_output_effects_get(struct wlr_scene_output* output, bool create);
@@ -40,10 +42,10 @@ struct wlr_box output_effects_cursor_box(const struct scene_output_effects* effe
 
 bool output_effects_active(const struct scene_output_effects* effects);
 
-void render_output_effects(struct scene_output_effects* effects, const struct render_data* data);
+bool render_output_effects(struct scene_output_effects* effects, const struct render_data* data);
 
 // Magnifies what the target holds, software cursors included.
-void render_output_zoom(struct scene_output_effects* effects, const struct render_data* data);
+void render_output_zoom(struct scene_output_effects* effects, const struct render_data* data, bool cursor_transformed);
 
 void output_effects_release_capture(struct wlr_scene_output* scene_output);
 
