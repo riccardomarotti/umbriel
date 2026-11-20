@@ -10,11 +10,13 @@
 #include "output/page_flip_retry.h"
 #include "output/vrr_transition.h"
 #include "scene/effect_audio.h"
+#include "scene/effect_input_mapping.h"
 #include "scene/effect_selection.h"
 #include "scene/live_effect_uniforms.h"
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -99,8 +101,20 @@ namespace umbriel {
     // Pushes the effect capture policy and the screen and cursor presets to this output's scene. Detached while
     // effects are suspended; the instances are visible only while the output is enabled.
     void applyOutputEffects();
+    // Matrix associated with the most recently displayed frame of this output.
+    const EffectInputMapping* presentedInputMapping() const {
+      // When the cursor is warped with the scene, hit-test using source
+      // coordinates directly to avoid applying the mapping twice.
+      return !m_presentedCursorWithScreen && m_presentedInputMapping ? &*m_presentedInputMapping : nullptr;
+    }
     EffectSlot& screenEffectSlot() { return m_screenEffectSlot; }
     const EffectSlot& screenEffectSlot() const { return m_screenEffectSlot; }
+    // Mapping bound for the next render, not the mapping used to hit-test presented pixels.
+    const EffectInputMapping* screenCursorMapping() const {
+      return m_transformCursorWithScreen && m_effectLiveUniforms && m_effectLiveUniforms->inputMapping
+          ? &*m_effectLiveUniforms->inputMapping
+          : nullptr;
+    }
     OutputZoom& zoom() { return *m_zoom; }
     // Captures are released only by a built frame: asks for one when the last frame kept effects out of a capture.
     void scheduleEffectCaptureRelease();
@@ -189,6 +203,7 @@ namespace umbriel {
       Output& m_output;
       wlr_buffer* m_buffer = nullptr;
       DirectScanoutState m_state;
+      std::optional<uint32_t> m_inputMappingSequence;
       wl_listener m_commit{};
     };
     bool tearingEligible(View* view) const;
@@ -250,6 +265,8 @@ namespace umbriel {
     bool fullscreenCoversOutput() const;
     void handleRequestState(void* data);
     void handlePresent(void* data);
+    void handleInputMappingPresent(uint32_t sequence, bool presented);
+    void setScreenCursorTransform(bool enabled);
     void handleDestroy();
     // Full configuration stages geometry. Frame-bound HDR transitions reuse
     // the live geometry and carry a freshly rendered scene buffer.
@@ -325,6 +342,7 @@ namespace umbriel {
     bool m_gammaDirty = false;
     bool m_vrrPending = false; // a VRR change waiting for the next frame commit
     bool m_softwareCursorLocked = false;
+    bool m_transformCursorWithScreen = false;
     bool m_animationRenderLocked = false;
     bool m_fullscreenAboveTopLayer = false;
     CursorPlaneState m_lastCursorPlane{};
@@ -364,6 +382,16 @@ namespace umbriel {
     float m_effectSeconds = 0.0F;
     bool m_outputEffectsTimed = false; // a visible screen or cursor instance here reads umbriel_time
     std::optional<LiveEffectUniforms> m_effectLiveUniforms; // values latched for the selected screen program
+    struct InputMappingCommit {
+      uint32_t sequence = 0;
+      std::optional<EffectInputMapping> mapping;
+      bool cursorWithScreen = false;
+      bool committed = false;
+      std::optional<bool> earlyPresent = std::nullopt;
+    };
+    std::optional<EffectInputMapping> m_presentedInputMapping;
+    bool m_presentedCursorWithScreen = false;
+    std::deque<InputMappingCommit> m_pendingInputMappings;
     char m_cursorEffectOwner{};        // ledger identity of the cursor slot; the screen slot uses `this`
     bool m_effectCaptureBuilt = false; // the last built frame had an effect capture pending
     View* m_autoHdrOwner = nullptr;

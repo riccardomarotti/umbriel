@@ -20,6 +20,8 @@ namespace umbriel {
     void step(int direction, double lx, double ly);
     void reset();
     void pointerMoved(double lx, double ly);
+    // Update the render parameters after the output binds a new screen mapping.
+    void apply();
     bool zoomed() const { return m_factor.current() > 1.0 || m_factor.target() > 1.0; }
 
     AnimationPhase animationPhase() const override { return AnimationPhase::Overlays; }
@@ -29,7 +31,6 @@ namespace umbriel {
 
   private:
     void retarget(double factor, double lx, double ly);
-    void apply();
     void animateTo(double factor);
     void focus(const wlr_box& box, double lx, double ly);
 

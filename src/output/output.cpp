@@ -62,20 +62,27 @@ namespace umbriel {
   namespace {
     constexpr Logger kLog("output");
 
-    // Only inputs read by this screen program can cause damage. An empty but
-    // present snapshot still matters to a shader reading feed availability.
+    // Only inputs read by this screen program can cause shader damage. The
+    // input mapping and cursor mode also matter to the presented frame.
     std::optional<LiveEffectUniforms>
     screenLiveUniforms(const LiveEffectUniforms* live, const fx_effect_shader* screen) {
       if (live == nullptr || screen == nullptr) {
         return std::nullopt;
       }
-      LiveEffectUniforms result{.output = live->output};
+      LiveEffectUniforms result{
+          .output = live->output,
+          .inputMapping = live->inputMapping,
+          .cursorWithScreen = live->cursorWithScreen,
+      };
       for (size_t i = 0; i < live->count; ++i) {
         if (fx_effect_shader_reads(screen, live->uniforms[i].name)) {
           result.uniforms[result.count++] = live->uniforms[i];
         }
       }
-      if (result.count == 0 && !fx_effect_shader_reads(screen, "umbriel_live_available")) {
+      if (result.count == 0
+          && !result.inputMapping
+          && !result.cursorWithScreen
+          && !fx_effect_shader_reads(screen, "umbriel_live_available")) {
         return std::nullopt;
       }
       return result;
@@ -325,13 +332,27 @@ namespace umbriel {
     armEffectFrame(static_cast<uint64_t>(now.tv_sec) * 1000 + static_cast<uint64_t>(now.tv_nsec) / 1'000'000);
   }
 
+  void Output::setScreenCursorTransform(bool enabled) {
+    if (m_transformCursorWithScreen != enabled) {
+      m_transformCursorWithScreen = enabled;
+      applyCursorConfig();
+      wlr_scene_output_set_screen_effect_transform_cursor(m_sceneOutput, enabled);
+    }
+  }
+
   void Output::applyOutputEffects() {
+    const auto previousInputMapping = m_effectLiveUniforms ? m_effectLiveUniforms->inputMapping : std::nullopt;
+    const wlr_box outputBuffer{.x = 0, .y = 0, .width = m_output->width, .height = m_output->height};
     EffectRegistry& registry = m_server->effects();
     const Effects& settings = config().effects;
     // Nothing configured: touch nothing (no addon, no scene calls). The registry's counts are zero too; a bound
     // screen or cursor slot keeps a ledger instance, so it is still detached below.
     if (settings.presets.empty() && !registry.active() && !registry.persistentReferenced()) {
       m_effectLiveUniforms.reset();
+      setScreenCursorTransform(false);
+      if (previousInputMapping) {
+        wlr_scene_output_damage_box(m_sceneOutput, &outputBuffer);
+      }
       return;
     }
     wlr_scene_output_set_effect_capture_policy(m_sceneOutput, settings.inCapture);
@@ -384,6 +405,18 @@ namespace umbriel {
     } else {
       wlr_scene_output_set_screen_effect(m_sceneOutput, nullptr, nullptr);
       registry.removeInstance(this);
+    }
+    setScreenCursorTransform(
+        m_effectLiveUniforms && m_effectLiveUniforms->cursorWithScreen && !m_server->sessionLocked()
+    );
+    // Mapping participates in pending detection and shares the effect-frame timer. Damage the buffer on that frame
+    // even if the screen shader's uniforms are unchanged.
+    const auto inputMapping = m_effectLiveUniforms ? m_effectLiveUniforms->inputMapping : std::nullopt;
+    if (previousInputMapping != inputMapping) {
+      wlr_scene_output_damage_box(m_sceneOutput, &outputBuffer);
+    }
+    if (m_zoom->zoomed()) {
+      m_zoom->apply();
     }
     const Cursor* pointer = m_server->cursor();
     if (cursorPreset != nullptr && pointer != nullptr) {
@@ -1638,7 +1671,8 @@ namespace umbriel {
   }
 
   void Output::applyCursorConfig() {
-    const bool lockSoftwareCursor = !config().input.cursor.hardwareCursor;
+    const bool lockSoftwareCursor =
+        !config().input.cursor.hardwareCursor || m_transformCursorWithScreen || m_presentedCursorWithScreen;
     if (lockSoftwareCursor == m_softwareCursorLocked) {
       return;
     }
@@ -1970,11 +2004,30 @@ namespace umbriel {
     // the scene, and avoid attributing a later cursor or metadata commit to an earlier failed scene build.
     m_buffer = state.buffer;
     m_state = output.builtDirectScanout();
+    const auto& live = output.m_effectLiveUniforms;
+    const auto mapping =
+        live && wlr_scene_output_screen_effect_rendered(output.m_sceneOutput) ? live->inputMapping : std::nullopt;
+    if (mapping || output.m_presentedInputMapping || !output.m_pendingInputMappings.empty()) {
+      // Stage before submitting: a backend can emit present synchronously, before the commit event.
+      m_inputMappingSequence = output.m_output->commit_seq + 1;
+      output.m_pendingInputMappings.push_back({
+          .sequence = *m_inputMappingSequence,
+          .mapping = mapping,
+          .cursorWithScreen = mapping.has_value() && output.m_transformCursorWithScreen,
+      });
+    }
     m_commit.notify = onCommit;
     wl_signal_add(&output.m_output->events.commit, &m_commit);
   }
 
-  Output::SceneCommit::~SceneCommit() { wl_list_remove(&m_commit.link); }
+  Output::SceneCommit::~SceneCommit() {
+    wl_list_remove(&m_commit.link);
+    if (m_inputMappingSequence) {
+      std::erase_if(m_output.m_pendingInputMappings, [&](const InputMappingCommit& pending) {
+        return pending.sequence == *m_inputMappingSequence;
+      });
+    }
+  }
 
   void Output::SceneCommit::onCommit(wl_listener* listener, void* data) {
     SceneCommit* self;
@@ -1987,6 +2040,21 @@ namespace umbriel {
     // A synchronous backend attempt can account for this built buffer only once.
     wl_list_remove(&self->m_commit.link);
     wl_list_init(&self->m_commit.link);
+    if (self->m_inputMappingSequence) {
+      Output& output = self->m_output;
+      auto& pending = output.m_pendingInputMappings.back();
+      pending.sequence = event->output->commit_seq;
+      pending.committed = true;
+      self->m_inputMappingSequence.reset();
+      if (pending.earlyPresent) {
+        output.handleInputMappingPresent(pending.sequence, *pending.earlyPresent);
+      } else {
+        constexpr size_t kMaxPendingMappingFrames = 32;
+        if (output.m_pendingInputMappings.size() > kMaxPendingMappingFrames) {
+          output.m_pendingInputMappings.pop_front();
+        }
+      }
+    }
   }
 
   DirectScanoutState Output::builtDirectScanout() const {
@@ -2565,6 +2633,35 @@ namespace umbriel {
     wlr_output_schedule_frame(m_output);
   }
 
+  void Output::handleInputMappingPresent(uint32_t sequence, bool presented) {
+    const auto pending = std::ranges::find(m_pendingInputMappings, sequence, &InputMappingCommit::sequence);
+    if (pending == m_pendingInputMappings.end()) {
+      return;
+    }
+    if (!pending->committed) {
+      pending->earlyPresent = presented;
+      return;
+    }
+    if (!presented) {
+      m_pendingInputMappings.erase(pending);
+      return;
+    }
+    const bool modeChanged = m_presentedCursorWithScreen != pending->cursorWithScreen;
+    const bool changed = modeChanged || m_presentedInputMapping != pending->mapping;
+    m_presentedInputMapping = pending->mapping;
+    m_presentedCursorWithScreen = pending->cursorWithScreen;
+    // Once this buffer is visible, older commits cannot update the mapping.
+    m_pendingInputMappings.erase(m_pendingInputMappings.begin(), pending + 1);
+    if (modeChanged) {
+      applyCursorConfig();
+    }
+    if (changed) {
+      if (Cursor* cursor = m_server->cursor()) {
+        cursor->refreshPointerContents(this);
+      }
+    }
+  }
+
   void Output::handlePresent(void* data) {
     const auto* event = static_cast<const wlr_output_event_present*>(data);
 #ifdef TRACY_ENABLE
@@ -2596,6 +2693,7 @@ namespace umbriel {
     if (SessionLock* lock = m_server->sessionLock()) {
       lock->handleOutputPresent(*this, event->commit_seq, event->presented);
     }
+    handleInputMappingPresent(event->commit_seq, event->presented);
     if (!m_trackingPresentation || event->commit_seq != m_trackedPresentationCommitSeq) {
       return;
     }

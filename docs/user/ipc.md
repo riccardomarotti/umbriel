@@ -315,13 +315,21 @@ External applications can supply numeric uniforms to the selected screen effect 
 }
 ```
 
-Only version 1 is accepted, with exactly the five fields shown. The output must be an enabled connector name, not a monitor identity. Each snapshot contains one to four uniforms with distinct GLSL identifier names of at most 31 characters; the `umbriel_` prefix is reserved. Types are `float`, `vec2`, `vec3`, and `vec4`. Values are finite numbers representable as floats: a scalar for `float`, or an array of the corresponding length for a vector.
+Version 1 accepts exactly the five fields shown. Version 2 adds an input mapping, described below. The output must be an enabled connector name, not a monitor identity. Each snapshot contains one to four uniforms with distinct GLSL identifier names of at most 31 characters; the `umbriel_` prefix is reserved. Types are `float`, `vec2`, `vec3`, and `vec4`. Values are finite numbers representable as floats: a scalar for `float`, or an array of the corresponding length for a vector.
 
-Each request, including its newline, is limited to 4,096 bytes. The first accepted snapshot claims exclusive ownership of the output for that connection. Different outputs can have separate producers. Wait for `{"ok":true}` before sending the next snapshot; the reply acknowledges acceptance, not presentation. The latest complete snapshot replaces the previous one and is sampled at effect-frame time, subject to `effects.max_fps`. Unchanged values and values not read by the selected shader do not request extra frames.
+Each request, including its newline, is limited to 4,096 bytes. The first accepted snapshot claims exclusive ownership of the output for that connection. Different outputs can have separate producers. Wait for `{"ok":true}` before sending the next snapshot; the reply acknowledges acceptance, not presentation. The latest complete snapshot replaces the previous one and is sampled at effect-frame time, subject to `effects.max_fps`. Unchanged snapshots do not request extra frames. Changing only a uniform not read by the selected shader does not request a frame.
 
 Keep sending snapshots while the feed is active, including when values are unchanged. Disconnect or 250 ms without a snapshot clears the feed. Removing the output also clears its feed. Requests are rejected while the session is locked or inactive.
 
-Declare matching uniforms in the screen shader. The compositor supplies only uniforms used by that shader. Missing custom numeric values are zero, including after disconnect and on outputs without a feed. A value with a mismatched GLSL type is ignored. The optional `uniform float umbriel_live_available;` is 1 while a snapshot is available and 0 otherwise; use it to select a fallback when the producer is absent. The feed does not select a screen effect or change input coordinates. Select the effect separately using configuration or an [effect action](effects.md#runtime-selection).
+Declare matching uniforms in the screen shader. The compositor supplies only uniforms used by that shader. Missing custom numeric values are zero, including after disconnect and on outputs without a feed. A value with a mismatched GLSL type is ignored. The optional `uniform float umbriel_live_available;` is 1 while a snapshot is available and 0 otherwise; use it to select a fallback when the producer is absent. The feed does not select a screen effect. Select it separately using configuration or an [effect action](effects.md#runtime-selection).
+
+### Pointer mapping (version 2)
+
+To align desktop pointer hit testing with a screen shader that warps the scene, send version 2 with the same fields and a required `input_mapping` array of nine finite numbers. This row-major projective matrix maps visible output UV to source scene UV on the same output, with `(0, 0)` at the top left. For `[a,b,c, d,e,f, g,h,i]`, divide `(a*u + b*v + c, d*u + e*v + f)` by `g*u + h*v + i`. The identity is `[1,0,0, 0,1,0, 0,0,1]`. The matrix must be non-singular. Points outside the source image or behind the projection do not hit scene content.
+
+The producer supplies the matrix that matches its shader uniforms. A mapping-only change requests an effect frame at the usual rate limit. The mapping changes when the corresponding frame is presented, not when the request is acknowledged. A version 1 snapshot or a cleared feed returns to ordinary pointer coordinates on presentation.
+
+By default the pointer is drawn after the screen effect. Set the optional boolean `cursor_with_screen` to `true` to draw the software pointer before the effect instead. In that mode the shader warps the scene and pointer together, and pointer input uses the original scene coordinates.
 
 ## Inspection commands
 

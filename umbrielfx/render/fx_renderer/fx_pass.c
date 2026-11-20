@@ -1600,9 +1600,9 @@ void fx_render_pass_end_effect(struct fx_gles_render_pass* pass, const struct fx
   wlr_texture_destroy(texture);
 }
 
-void fx_render_pass_effect_in_place(struct fx_gles_render_pass* pass, const struct fx_effect_composite* composite) {
+bool fx_render_pass_effect_in_place(struct fx_gles_render_pass* pass, const struct fx_effect_composite* composite) {
   if (pass->fx_offscreen_buffers == NULL) {
-    return;
+    return false;
   }
   // umbriel_mask rounds umbriel_size, so the drawn box is the node box.
   struct fx_effect_composite in_place = *composite;
@@ -1611,14 +1611,14 @@ void fx_render_pass_effect_in_place(struct fx_gles_render_pass* pass, const stru
   const struct wlr_box target_box = {.width = pass->buffer->buffer->width, .height = pass->buffer->buffer->height};
   struct wlr_box visible;
   if (!wlr_box_intersection(&visible, &in_place.box, &target_box)) {
-    return;
+    return false;
   }
   // Sampled from a copy: a program may read any texel of its rectangle while
   // writing others, which GL forbids on the bound target.
   struct fx_framebuffer* source =
       acquire_scratch_buffer(pass, true, pass->buffer->buffer->width, pass->buffer->buffer->height);
   if (source == NULL) {
-    return;
+    return false;
   }
   pixman_region32_t region;
   pixman_region32_init_rect(&region, visible.x, visible.y, visible.width, visible.height);
@@ -1639,11 +1639,12 @@ void fx_render_pass_effect_in_place(struct fx_gles_render_pass* pass, const stru
       renderer->in_place_copy_failure_logged = true;
       wlr_log(WLR_ERROR, "Cannot copy the target for an in-place effect; drawing it without the effect");
     }
-    return;
+    return false;
   }
   effect_composite(pass, &in_place, texture, &in_place.box);
   wlr_texture_destroy(texture);
   fx_scratch_release(pass->fx_offscreen_buffers, source);
+  return true;
 }
 
 void fx_render_pass_end_animation(

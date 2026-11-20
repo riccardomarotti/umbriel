@@ -3441,12 +3441,23 @@ static bool scene_output_render_compositions(
     } else {
       render_workspace_scene(options, &clean);
     }
+    const bool warp_capture_cursor = !*capture_failed
+        && clean.include_capture_effects
+        && output_effects != NULL
+        && output_effects->screen != NULL
+        && output_effects->transform_software_cursor_with_screen;
+    if (warp_capture_cursor) {
+      wlr_output_add_software_cursors_to_render_pass(output, render_pass, &data->damage);
+    }
+    bool screen_rendered = false;
     if (!*capture_failed) {
-      render_output_effects(output_effects, &clean);
+      screen_rendered = render_output_effects(output_effects, &clean);
       *capture_failed = capture_exclusion && fx_pass->animation_failed;
     }
-    wlr_output_add_software_cursors_to_render_pass(output, render_pass, &data->damage);
-    render_output_zoom(output_effects, &clean);
+    if (!warp_capture_cursor) {
+      wlr_output_add_software_cursors_to_render_pass(output, render_pass, &data->damage);
+    }
+    render_output_zoom(output_effects, &clean, warp_capture_cursor && screen_rendered);
     if (!*capture_failed && fx_render_pass_save_effect_capture(fx_pass)) {
       fx_pass->output_buffer->effect_capture_owner = scene_output;
       // Start the display composition from the background again.
@@ -3483,6 +3494,7 @@ static bool scene_output_build_state(
     options = &default_options;
   }
   scene_output->capture_exclusion_active = options->capture_exclusion;
+  scene_output->screen_effect_rendered = false;
   if (options->capture_exclusion) {
     reset_capture_outputs(&scene_output->scene->tree.node, scene_output);
   }
@@ -3976,10 +3988,18 @@ static bool scene_output_build_state(
     }
   }
 
-  // A frame left unfiltered for a failed capture save shows no output effects either.
-  if (!cursors_drawn) {
-    render_output_effects(output_effects, &render_data);
+  // Place the software cursor in the same source image as the desktop
+  // when requested, so both are transformed by the selected screen effect.
+  const bool warp_software_cursor = !cursors_drawn
+      && output_effects != NULL
+      && output_effects->screen != NULL
+      && output_effects->transform_software_cursor_with_screen;
+  if (warp_software_cursor) {
+    wlr_output_add_software_cursors_to_render_pass(output, render_pass, &render_data.damage);
   }
+  // A frame left unfiltered for a failed capture save shows no output effects either.
+  const bool repainted = !pixman_region32_empty(&render_data.damage);
+  const bool screen_rendered = !cursors_drawn && render_output_effects(output_effects, &render_data);
 
   if (debug_damage == WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
     struct highlight_region* damage;
@@ -4001,8 +4021,10 @@ static bool scene_output_build_state(
   }
 
   if (!cursors_drawn) {
-    wlr_output_add_software_cursors_to_render_pass(output, render_pass, &render_data.damage);
-    render_output_zoom(output_effects, &render_data);
+    if (!warp_software_cursor) {
+      wlr_output_add_software_cursors_to_render_pass(output, render_pass, &render_data.damage);
+    }
+    render_output_zoom(output_effects, &render_data, warp_software_cursor && screen_rendered);
   }
 
   if (blur_saved_pixels != NULL) {
@@ -4017,6 +4039,13 @@ static bool scene_output_build_state(
     fx_pass->fx_offscreen_buffers = fbos;
   }
   const bool submitted = wlr_render_pass_submit(render_pass);
+  if (submitted) {
+    // An empty repaint retains this buffer's pixels, not necessarily those of the previous build.
+    if (repainted) {
+      output_buffer->screen_effect_rendered = screen_rendered;
+    }
+    scene_output->screen_effect_rendered = output_buffer->screen_effect_rendered;
+  }
   // Internal effect copies must read the in-progress composition. Publish the
   // capture guard after submission, before committing it to protocol consumers.
   output_buffer->capture_policy_owner = scene_output;

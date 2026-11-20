@@ -459,6 +459,7 @@ namespace {
     state.hasPointerPosition = true;
     state.pointerX = wl_fixed_to_int(x);
     state.pointerY = wl_fixed_to_int(y);
+    std::println("pointer-enter x={} y={}", state.pointerX, state.pointerY);
   }
   void pointerLeave(void* data, wl_pointer*, uint32_t, wl_surface*) {
     static_cast<State*>(data)->hasPointerPosition = false;
@@ -485,7 +486,10 @@ namespace {
       state.pendingReleaseSerial = serial;
     }
   }
-  void pointerAxis(void*, wl_pointer*, uint32_t, uint32_t, wl_fixed_t) {}
+  void pointerAxis(void* data, wl_pointer*, uint32_t, uint32_t, wl_fixed_t) {
+    const auto& state = *static_cast<State*>(data);
+    std::println("pointer-axis x={} y={}", state.pointerX, state.pointerY);
+  }
   void pointerFrame(void* data, wl_pointer*) {
     auto& state = *static_cast<State*>(data);
     if (state.pendingReleaseSerial == 0) {

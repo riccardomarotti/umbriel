@@ -3482,12 +3482,48 @@ static bool test_output_effects(struct fixture* fixture) {
     ok &= fixture_read_pixel(fixture, state.buffer, 12, 12, captured)
         && check(captured[0] > 250 && captured[1] < 5, "the capture has no cursor effect");
   }
+  // Hold the filtered buffer so the next build acquires another target. A failed
+  // screen pass leaves that one plain even though the same shader is configured.
+  wlr_scene_output_acknowledge_damage_for_test(scene_output, &state);
+  struct wlr_output_state plain;
+  wlr_output_state_init(&plain);
+  options.effect_capture_pending = false;
+  fx_renderer_fail_target_copies_for_test(fixture->renderer, true);
+  ok &= check(
+      wlr_scene_output_build_state(scene_output, &plain, &options) && plain.buffer != NULL,
+      "renders a second display buffer"
+  );
+  fx_renderer_fail_target_copies_for_test(fixture->renderer, false);
+  ok &= check(!wlr_scene_output_screen_effect_rendered(scene_output), "failed screen pass does not map input");
+  wlr_scene_output_acknowledge_damage_for_test(scene_output, &plain);
+
+  // Release each target in turn. Neither needs a repaint; input must follow
+  // the retained pixels, not the shader binding or the previous build.
+  for (int i = 0; i < 2; ++i) {
+    const bool filtered = i == 0;
+    struct wlr_output_state* reused = filtered ? &state : &plain;
+    wlr_output_state_finish(reused);
+    wlr_output_state_init(reused);
+    ok &= check(
+        wlr_scene_output_build_state(scene_output, reused, &options) && reused->buffer != NULL, "reuses display buffer"
+    );
+    if (reused->buffer != NULL) {
+      uint8_t display[4];
+      ok &= check(pixman_region32_empty(&reused->damage), "no new damage");
+      ok &= fixture_read_display_pixel(fixture, reused->buffer, 2, 2, display)
+          && check(display[filtered ? 2 : 0] > 250 && display[filtered ? 0 : 2] < 5, "retains display pixels");
+      ok &= check(
+          wlr_scene_output_screen_effect_rendered(scene_output) == filtered, "input mapping follows retained pixels"
+      );
+    }
+  }
   wlr_output_state_finish(&state);
+  wlr_output_state_finish(&plain);
   // Without a screen effect, motion damages only the old and new cursor squares.
   wlr_scene_output_set_screen_effect(scene_output, NULL, NULL);
-  options.effect_capture_pending = false;
   wlr_output_state_init(&state);
   ok &= check(wlr_scene_output_build_state(scene_output, &state, &options), "renders the cursor effect alone");
+  ok &= check(!wlr_scene_output_screen_effect_rendered(scene_output), "a cursor-only redraw is not screen-filtered");
   wlr_scene_output_acknowledge_damage_for_test(scene_output, &state);
   wlr_output_state_finish(&state);
   wlr_scene_output_set_effect_pointer(scene_output, 4, 4, true);

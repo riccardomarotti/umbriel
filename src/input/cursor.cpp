@@ -535,7 +535,11 @@ namespace umbriel {
       return targets;
     }
 
-    wlr_output* wlrOutput = wlr_output_layout_output_at(m_server->outputLayout(), m_cursor->x, m_cursor->y);
+    const auto position = cardDrag ? mappedScenePosition() : std::optional{std::pair{m_cursor->x, m_cursor->y}};
+    if (!position) {
+      return targets;
+    }
+    wlr_output* wlrOutput = wlr_output_layout_output_at(m_server->outputLayout(), position->first, position->second);
     Output* output = m_server->outputFromWlr(wlrOutput);
     WorkspaceGroup* group = output != nullptr ? output->workspaceGroup() : nullptr;
     Workspace* active = group != nullptr ? group->active() : nullptr;
@@ -560,11 +564,11 @@ namespace umbriel {
         return false;
       }
       const double trigger = std::min(static_cast<double>(edge.triggerZone), extent / 2.0);
-      const double position = verticalAxis ? m_cursor->y : m_cursor->x;
-      if (position < origin + trigger) {
-        *speed = -edge.maxSpeed * std::clamp((origin + trigger - position) / trigger, 0.0, 1.0);
-      } else if (position > origin + extent - trigger) {
-        *speed = edge.maxSpeed * std::clamp((position - (origin + extent - trigger)) / trigger, 0.0, 1.0);
+      const double along = verticalAxis ? position->second : position->first;
+      if (along < origin + trigger) {
+        *speed = -edge.maxSpeed * std::clamp((origin + trigger - along) / trigger, 0.0, 1.0);
+      } else if (along > origin + extent - trigger) {
+        *speed = edge.maxSpeed * std::clamp((along - (origin + extent - trigger)) / trigger, 0.0, 1.0);
       }
       return *speed != 0;
     };
@@ -1146,7 +1150,13 @@ namespace umbriel {
       double sy = 0;
       wlr_surface* surface = nullptr;
       LayerSurface* layer = nullptr;
-      m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy, &layer);
+      const auto mapped = mappedScenePosition();
+      if (!mapped) {
+        resetWheelAccumulation();
+        overview->cancelNavigation();
+        return;
+      }
+      m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy, &layer);
       if (!overviewPassthroughLayer(layer)) {
         if (!overview->interactive()) {
           return;
@@ -1155,7 +1165,7 @@ namespace umbriel {
           resetWheelAccumulation();
           // libinput already applies natural scrolling to axis events.
           overview->handleTouchpadAxis(
-              event->pointer, isVertical, event->delta, event->time_msec, m_cursor->x, m_cursor->y
+              event->pointer, isVertical, event->delta, event->time_msec, mapped->first, mapped->second
           );
           return;
         }
@@ -1168,10 +1178,14 @@ namespace umbriel {
             * factor;
         double& accumulated = m_wheelAccum[axis];
         while (std::abs(accumulated) >= 1.0) {
-          overview->handleAxisNotch(overviewVertical, accumulated, m_cursor->x, m_cursor->y);
+          overview->handleAxisNotch(overviewVertical, accumulated, mapped->first, mapped->second);
           accumulated -= std::copysign(1.0, accumulated);
         }
         return;
+      }
+      // A new mapping can put the panel under a stationary pointer between motion and the wheel event.
+      if (surface != nullptr && pointerContentsStale(surface, sx, sy)) {
+        setPointerFocus(surface, sx, sy, event->time_msec);
       }
     }
 
@@ -1238,8 +1252,12 @@ namespace umbriel {
     double sy = 0;
     wlr_surface* surface = nullptr;
     LayerSurface* layer = nullptr;
-    View* view = m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy, &layer);
-    const std::optional<TabHit> hit = tabBarHitAt(*m_server, m_cursor->x, m_cursor->y, surface, view, layer);
+    const auto mapped = mappedScenePosition();
+    if (!mapped) {
+      return false;
+    }
+    View* view = m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy, &layer);
+    const std::optional<TabHit> hit = tabBarHitAt(*m_server, mapped->first, mapped->second, surface, view, layer);
     Workspace* workspace = hit ? hit->tab->workspace() : nullptr;
     if (workspace == nullptr || !workspace->layoutConfig().tabs.scrollSwitchesTabs) {
       return false;
@@ -1268,6 +1286,38 @@ namespace umbriel {
     wlr_seat_pointer_notify_frame(m_server->seat()->wlr());
   }
 
+  std::optional<std::pair<double, double>> Cursor::mappedScenePosition() const {
+    return mappedScenePosition(m_cursor->x, m_cursor->y);
+  }
+
+  std::optional<std::pair<double, double>> Cursor::mappedScenePosition(double x, double y) const {
+    if (m_server->sessionLocked()) {
+      return std::pair{x, y};
+    }
+    wlr_output* wlrOutput = wlr_output_layout_output_at(m_server->outputLayout(), x, y);
+    const Output* output = m_server->outputFromWlr(wlrOutput);
+    if (output == nullptr) {
+      return std::pair{x, y};
+    }
+    const EffectInputMapping* mapping = output->presentedInputMapping();
+    if (mapping == nullptr) {
+      return std::pair{x, y};
+    }
+    const wlr_box box = output->layoutBox();
+    if (box.width <= 0 || box.height <= 0) {
+      return std::nullopt;
+    }
+    const auto source = mapping->sourceAt((x - box.x) / box.width, (y - box.y) / box.height);
+    if (!source) {
+      return std::nullopt;
+    }
+    // Keep an exact UV edge inside this output rather than hit-testing on its neighbour.
+    return std::pair{
+        std::min(box.x + source->x * box.width, std::nextafter(static_cast<double>(box.x) + box.width, box.x)),
+        std::min(box.y + source->y * box.height, std::nextafter(static_cast<double>(box.y) + box.height, box.y)),
+    };
+  }
+
   void Cursor::processMotion(uint32_t timeMsec, double oldX, double oldY, bool allowFocusChange) {
     updateHotCorner();
     forwardEffectPointer();
@@ -1291,7 +1341,13 @@ namespace umbriel {
         && overview->active()
         && !m_server->sessionLocked()
         && m_server->seat()->wlr()->drag == nullptr) {
-      overview->handleMotion(m_cursor->x, m_cursor->y, timeMsec, m_cursor->x != oldX || m_cursor->y != oldY);
+      const auto mapped = mappedScenePosition();
+      if (!mapped) {
+        overview->cancelPointerInteraction();
+        clearPointerFocus();
+        return;
+      }
+      overview->handleMotion(mapped->first, mapped->second, timeMsec, m_cursor->x != oldX || m_cursor->y != oldY);
       if (overview->dragging()) {
         clearPointerFocus();
         if (overview->cardDragging()) {
@@ -1303,7 +1359,7 @@ namespace umbriel {
       double sy = 0;
       wlr_surface* surface = nullptr;
       LayerSurface* layer = nullptr;
-      m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy, &layer);
+      m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy, &layer);
       if (overviewPassthroughLayer(layer) && surface != nullptr) {
         setPointerFocus(surface, sx, sy, timeMsec);
         wlr_seat_pointer_notify_motion(m_server->seat()->wlr(), timeMsec, sx, sy);
@@ -1374,8 +1430,13 @@ namespace umbriel {
       // would turn compositor-driven window animation into apparent pointer travel and make small clicks look like
       // client drags.
       const double scale = surfaceScale(seat->pointer_state.focused_surface);
-      const double sx = seat->pointer_state.sx + ((m_cursor->x - oldX) * scale);
-      const double sy = seat->pointer_state.sy + ((m_cursor->y - oldY) * scale);
+      const auto previous = mappedScenePosition(oldX, oldY);
+      const auto current = mappedScenePosition();
+      if (!previous || !current) {
+        return;
+      }
+      const double sx = seat->pointer_state.sx + ((current->first - previous->first) * scale);
+      const double sy = seat->pointer_state.sy + ((current->second - previous->second) * scale);
       wlr_seat_pointer_notify_motion(seat, timeMsec, sx, sy);
       updateConstraintForSurface(seat->pointer_state.focused_surface);
       return;
@@ -1386,7 +1447,8 @@ namespace umbriel {
     double sy = 0;
     wlr_surface* surface = nullptr;
     LayerSurface* layer = nullptr;
-    View* view = m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy, &layer);
+    const auto mapped = mappedScenePosition();
+    View* view = mapped ? m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy, &layer) : nullptr;
 
     m_server->notePointerHover(view);
     if (allowFocusChange
@@ -1394,7 +1456,7 @@ namespace umbriel {
         && layer == nullptr
         && view != nullptr
         && view->mapped()) {
-      view = hoverFocus(view, &surface, &sx, &sy, &layer, oldX, oldY);
+      view = hoverFocus(view, &surface, &sx, &sy, &layer, oldX, oldY, true);
     }
 
     if (surface != nullptr) {
@@ -1415,7 +1477,7 @@ namespace umbriel {
       );
     }
 
-    const auto frameHit = m_server->ssdFrameAt(m_cursor->x, m_cursor->y);
+    const auto frameHit = mapped ? m_server->ssdFrameAt(mapped->first, mapped->second) : std::nullopt;
     View* frameView = frameHit ? frameHit->view : nullptr;
     if (m_ssdHoverView != frameView && m_ssdHoverView != nullptr && m_ssdHoverView->ssdFrame() != nullptr) {
       m_ssdHoverView->ssdFrame()->setHovered(SsdFramePart::None);
@@ -1457,7 +1519,8 @@ namespace umbriel {
   }
 
   View* Cursor::hoverFocus(
-      View* view, wlr_surface** surface, double* sx, double* sy, LayerSurface** layer, double oldX, double oldY
+      View* view, wlr_surface** surface, double* sx, double* sy, LayerSurface** layer, double oldX, double oldY,
+      bool mapInput
   ) {
     wlr_seat* seat = m_server->seat()->wlr();
     // Hover must preserve a popup's seat grabs. Transferring keyboard focus would cancel the grab and dismiss it.
@@ -1496,7 +1559,9 @@ namespace umbriel {
     wlr_surface* oldSurface = nullptr;
     double oldSx = 0;
     double oldSy = 0;
-    View* oldView = m_server->viewAt(oldX, oldY, &oldSurface, &oldSx, &oldSy);
+    const auto previous = mapInput ? mappedScenePosition(oldX, oldY) : std::optional{std::pair{oldX, oldY}};
+    View* oldView =
+        previous ? m_server->viewAt(previous->first, previous->second, &oldSurface, &oldSx, &oldSy) : nullptr;
     const bool entered = view != oldView || (refocus && !hoverKeepsFocus(*view, scrollRefocus));
     // Workspace focus is remembered independently from the seat. A pinned window that kept focus across a workspace
     // switch can own the seat while this view remains its workspace's remembered focus, so only seat-global activation
@@ -1508,7 +1573,13 @@ namespace umbriel {
       m_server->focusView(view, FocusReason::PointerHover);
       // Scroll may have moved another surface under the cursor; refresh hit-test for
       // pointer notify only. Keyboard focus stays on the entered view until a real enter.
-      view = m_server->viewAt(m_cursor->x, m_cursor->y, surface, sx, sy, layer);
+      const auto current = mapInput ? mappedScenePosition() : std::optional{std::pair{m_cursor->x, m_cursor->y}};
+      if (!current) {
+        *surface = nullptr;
+        m_server->notePointerHover(nullptr);
+        return nullptr;
+      }
+      view = m_server->viewAt(current->first, current->second, surface, sx, sy, layer);
       m_server->notePointerHover(view);
     }
     return view;
@@ -1576,7 +1647,8 @@ namespace umbriel {
     double sx = 0;
     double sy = 0;
     LayerSurface* layer = nullptr;
-    View* view = m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy, &layer);
+    const auto mapped = mappedScenePosition();
+    View* view = mapped ? m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy, &layer) : nullptr;
     if (Workspace* workspace = view != nullptr ? view->workspace() : nullptr;
         workspace != nullptr && (workspace->arrangePending() || workspace->layoutMotionActive())) {
       return;
@@ -1626,7 +1698,8 @@ namespace umbriel {
     double sx = 0;
     double sy = 0;
     wlr_surface* surface = nullptr;
-    return m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy);
+    const auto mapped = mappedScenePosition();
+    return mapped ? m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy) : nullptr;
   }
 
   bool Cursor::pointerFocusPinned() const {
@@ -1697,7 +1770,8 @@ namespace umbriel {
     double sy = 0;
     wlr_surface* surface = nullptr;
     LayerSurface* layer = nullptr;
-    View* view = m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy, &layer);
+    const auto mapped = mappedScenePosition();
+    View* view = mapped ? m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy, &layer) : nullptr;
     m_server->notePointerHover(view);
     if (const Overview* overview = m_server->overview(); overview != nullptr
         && overview->active()
@@ -1735,7 +1809,10 @@ namespace umbriel {
       double sx = 0;
       double sy = 0;
       wlr_surface* surface = nullptr;
-      m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy);
+      const auto mapped = mappedScenePosition();
+      if (mapped) {
+        m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy);
+      }
       if (surface != nullptr) {
         const uint32_t timeMsec = monotonicMsec();
         wlr_seat_pointer_notify_enter(seat, surface, sx, sy);
@@ -1767,7 +1844,8 @@ namespace umbriel {
     double sy = 0;
     wlr_surface* surface = nullptr;
     LayerSurface* layer = nullptr;
-    View* view = m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy, &layer);
+    const auto mapped = mappedScenePosition();
+    View* view = mapped ? m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy, &layer) : nullptr;
     m_server->notePointerHover(view);
     if (!pointerContentsStale(surface, sx, sy)) {
       return;
@@ -1823,7 +1901,8 @@ namespace umbriel {
     }
 
     if (!modHeld) {
-      if (const auto hit = m_server->ssdFrameAt(m_cursor->x, m_cursor->y)) {
+      const auto mapped = mappedScenePosition();
+      if (const auto hit = mapped ? m_server->ssdFrameAt(mapped->first, mapped->second) : std::nullopt) {
         const char* name = "default";
         if (hit->part == SsdFramePart::Resize) {
           name = wlr_xcursor_get_resize_name(static_cast<enum wlr_edges>(hit->edges));
@@ -1855,7 +1934,8 @@ namespace umbriel {
     double sx = 0;
     double sy = 0;
     wlr_surface* surface = nullptr;
-    View* view = m_server->viewAt(m_cursor->x, m_cursor->y, &surface, &sx, &sy);
+    const auto mapped = mappedScenePosition();
+    View* view = mapped ? m_server->viewAt(mapped->first, mapped->second, &surface, &sx, &sy) : nullptr;
     updateInteractiveCursor(view);
   }
 

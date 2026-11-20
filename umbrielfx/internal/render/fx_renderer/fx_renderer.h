@@ -98,6 +98,7 @@ struct fx_framebuffer {
   const void* effect_capture_owner;
   const void* capture_policy_owner;
   bool capture_protected;
+  bool screen_effect_rendered; // retained display pixels in this swapchain target
 
   EGLImageKHR image;
   GLuint rbo;
