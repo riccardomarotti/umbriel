@@ -87,7 +87,11 @@ namespace umbriel {
       m_softwareCursors = zoomed;
       wlr_output_lock_software_cursors(m_output->wlr(), zoomed);
     }
-    wlr_scene_output_set_zoom(m_output->sceneOutput(), factor, m_u, m_v);
+    const auto* mapping = m_output->screenCursorMapping();
+    const auto focus = mapping != nullptr ? mapping->visibleAt(m_u, m_v) : std::nullopt;
+    wlr_scene_output_set_zoom_with_screen_focus(
+        m_output->sceneOutput(), factor, m_u, m_v, focus ? focus->x : m_u, focus ? focus->y : m_v
+    );
   }
 
 } // namespace umbriel

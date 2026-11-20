@@ -203,8 +203,9 @@ struct wlr_buffer* umbrielfx_scene_snapshot(
   render_background(pass, scene, buffer, &data.damage, WLR_RENDER_BLEND_MODE_NONE);
   bool ok = render_capture_scene(root != NULL ? root : &scene->tree.node, &data, scene_options);
   if (ok) {
-    render_output_effects(effects, &data);
-    render_output_zoom(effects, &data);
+    const bool screen_rendered = render_output_effects(effects, &data);
+    // Match the visible composition's zoom anchor even though snapshots omit the software cursor.
+    render_output_zoom(effects, &data, screen_rendered && effects->transform_software_cursor_with_screen);
     ok = !fx->animation_failed;
   }
   pixman_region32_fini(&data.damage);

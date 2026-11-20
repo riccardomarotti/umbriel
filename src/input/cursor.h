@@ -343,6 +343,10 @@ namespace umbriel {
 
     void warpTo(double lx, double ly, bool allowFocusChange);
     void sendRelativeMotion(uint32_t timeMsec, double dx, double dy, double unaccelDx, double unaccelDy);
+    // Returns the scene-space position under the physically drawn cursor, or no point
+    // when the active screen effect maps it outside the source image.
+    std::optional<std::pair<double, double>> mappedScenePosition() const;
+    std::optional<std::pair<double, double>> mappedScenePosition(double x, double y) const;
     void processMotion(uint32_t timeMsec, double oldX, double oldY, bool allowFocusChange = true);
     void processButton(const void* source, uint32_t timeMsec, uint32_t button, wl_pointer_button_state state);
     void dispatchButton(const void* source, uint32_t timeMsec, uint32_t button, wl_pointer_button_state state);
@@ -354,8 +358,8 @@ namespace umbriel {
     bool buttonInOverview(const void* source, uint32_t timeMsec, uint32_t button, wl_pointer_button_state state);
     void forgetSwitcherPresses(const void* source);
     void releaseButton(uint32_t timeMsec, uint32_t button);
-    bool pressSsdFrame(uint32_t timeMsec, uint32_t button, bool modHeld, View** view);
-    bool pressTabBar(uint32_t button, wlr_surface* surface, View* view, LayerSurface* layer);
+    bool pressSsdFrame(uint32_t timeMsec, uint32_t button, bool modHeld, View** view, double x, double y);
+    bool pressTabBar(uint32_t button, wlr_surface* surface, View* view, LayerSurface* layer, double x, double y);
     bool pressModGrab(uint32_t timeMsec, uint32_t button, View* view);
     void deliverPress(
         uint32_t timeMsec, uint32_t button, wlr_surface* surface, double sx, double sy, View* view, LayerSurface* layer
@@ -384,7 +388,7 @@ namespace umbriel {
     // scene held before this motion, and spares the walk at the old position while it is still current.
     View* hoverFocus(
         View* view, wlr_surface** surface, double* sx, double* sy, LayerSurface** layer, double oldX, double oldY,
-        SceneHit* hit = nullptr, const PointerHit* origin = nullptr
+        SceneHit* hit = nullptr, const PointerHit* origin = nullptr, bool mapInput = false
     );
     // Whether focus stays put while the pointer rests over `view`: a confinement the keyboard escaped, or a parent of
     // the focused transient (except after an explicit strip scroll revealed the parent).
