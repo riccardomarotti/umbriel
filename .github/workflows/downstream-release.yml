@@ -1,0 +1,341 @@
+name: Downstream stable release (input mapping)
+
+# Turns a stable upstream Umbriel release into the downstream input-mapping
+# release: candidate from the exact upstream commit, canonical patch, build and
+# test, downstream branch, GitHub binary release and both AUR packages.
+#
+# Publication only happens for scheduled runs and for a manual run with
+# dry_run = false. Pull requests and manual dry runs validate everything and
+# publish nothing.
+
+on:
+  schedule:
+    # After the main synchronization runs at 04:30 UTC.
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Optional stable upstream tag, for example v1.1.0'
+        required: false
+        type: string
+      pkgrel:
+        description: 'Package release; raise it to rebuild the same upstream version'
+        required: false
+        type: string
+      dry_run:
+        description: 'Validate without pushing branches, creating releases or publishing to the AUR'
+        required: false
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - '.github/workflows/downstream-release.yml'
+      - 'packaging/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: downstream-input-mapping-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: noctalia-dev/umbriel
+  DOWNSTREAM_BRANCH: input-mapping
+  PATCH_TAG: input-mapping-patch-v1
+  SOURCE_PACKAGE: umbriel-input-mapping
+  BIN_PACKAGE: umbriel-input-mapping-bin
+  ARCH_IMAGE: archlinux:base-devel
+
+jobs:
+  release:
+    name: Validate, release and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve the upstream release and plan the run
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          # plan switches the checkout to the upstream release without fork scripts.
+          TOOLS="$(mktemp -d "$RUNNER_TEMP/umbriel-tools.XXXXXXXX")"
+          cp -a "$GITHUB_WORKSPACE/packaging/downstream/." "$TOOLS/"
+          echo "TOOLS=$TOOLS" >> "$GITHUB_ENV"
+          WORK="$RUNNER_TEMP/downstream"
+          mkdir -p "$WORK"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+
+          dry_run=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule ||
+                ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "${{ inputs.dry_run }}" == false ) ]]; then
+            dry_run=false
+          fi
+          dry_args=()
+          [[ "$dry_run" == true ]] && dry_args=(--dry-run)
+
+          tag_args=()
+          [[ -n "${{ inputs.upstream_tag }}" ]] && tag_args=(--upstream-tag "${{ inputs.upstream_tag }}")
+          rel_args=()
+          [[ -n "${{ inputs.pkgrel }}" ]] && rel_args=(--pkgrel "${{ inputs.pkgrel }}")
+
+          python3 "$TOOLS/release.py" plan \
+            --repo "$GITHUB_WORKSPACE" \
+            --work-dir "$WORK" \
+            --branch "$DOWNSTREAM_BRANCH" \
+            --patch-tag "$PATCH_TAG" \
+            --upstream-repo "$UPSTREAM_REPOSITORY" \
+            --github-repo "$GITHUB_REPOSITORY" \
+            --source-package "$SOURCE_PACKAGE" \
+            --bin-package "$BIN_PACKAGE" \
+            "${tag_args[@]}" "${rel_args[@]}" "${dry_args[@]}"
+
+      - name: Build and test the candidate
+        if: ${{ steps.plan.outputs.needs_validation == 'true' && (steps.plan.outputs.branch_needs_update == 'true' || steps.plan.outputs.build_binary == 'true') }}
+        run: |
+          set -Eeuo pipefail
+          docker run --rm --shm-size=2g \
+            --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            --volume "$WORK:$WORK" \
+            --volume "$TOOLS:/downstream:ro" \
+            --env SRC="$GITHUB_WORKSPACE" \
+            --env BUILD="$WORK/candidate-build" \
+            --env COMMIT="${{ steps.plan.outputs.candidate_sha }}" \
+            --env HOST_UID="$(id -u)" \
+            "$ARCH_IMAGE" bash /downstream/build-candidate.sh
+
+      - name: Publish the validated downstream branch
+        if: ${{ steps.plan.outputs.needs_validation == 'true' && steps.plan.outputs.branch_needs_update == 'true' && steps.plan.outputs.dry_run == 'false' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          candidate="${{ steps.plan.outputs.candidate_sha }}"
+          current="${{ steps.plan.outputs.current_branch_sha }}"
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          lease=()
+          if [[ -n "$current" ]]; then
+            lease=("--force-with-lease=refs/heads/${DOWNSTREAM_BRANCH}:${current}")
+          fi
+          git push "${lease[@]}" "$remote" "$candidate:refs/heads/${DOWNSTREAM_BRANCH}"
+          echo "Published ${candidate} to ${DOWNSTREAM_BRANCH}."
+
+      - name: Render and validate the source package
+        if: ${{ steps.plan.outputs.needs_validation == 'true' }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$WORK/source-aur"
+          python3 "$TOOLS/release.py" render \
+            --templates "$WORK/templates.json" --state "$WORK/plan.json" --package source --out "$WORK/source-aur"
+
+          if [[ "${{ steps.plan.outputs.dry_run }}" == true ]]; then
+            # The branch is not published in a dry run, so validate the same
+            # recipe against a local mirror of the candidate commit.
+            git clone --quiet --bare "$GITHUB_WORKSPACE" "$WORK/mirror.git"
+            mkdir -p "$WORK/source-aur-dry"
+            python3 "$TOOLS/release.py" render \
+              --templates "$WORK/templates.json" --state "$WORK/plan.json" --package source \
+              --out "$WORK/source-aur-dry" --source-url "file://$WORK/mirror.git"
+            pkg_dir="$WORK/source-aur-dry"
+          else
+            pkg_dir="$WORK/source-aur"
+          fi
+
+          docker run --rm --shm-size=2g \
+            --volume "$WORK:$WORK" \
+            --volume "$TOOLS:/downstream:ro" \
+            --env PKG_DIR="$pkg_dir" \
+            --env KIND=source \
+            --env HOST_UID="$(id -u)" \
+            "$ARCH_IMAGE" bash /downstream/check-package.sh
+
+      - name: Build the binary archive
+        if: ${{ steps.plan.outputs.needs_validation == 'true' && steps.plan.outputs.build_binary == 'true' }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$WORK/artifacts"
+          docker run --rm --shm-size=2g \
+            --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            --volume "$WORK:$WORK" \
+            --volume "$TOOLS:/downstream:ro" \
+            --env SRC="$GITHUB_WORKSPACE" \
+            --env OUT="$WORK/artifacts" \
+            --env COMMIT="${{ steps.plan.outputs.candidate_sha }}" \
+            --env PKGVER="${{ steps.plan.outputs.pkgver }}" \
+            --env PKGREL="${{ steps.plan.outputs.pkgrel }}" \
+            --env NOTE_FILE="$WORK/source-aur/DOWNSTREAM.md" \
+            --env HOST_UID="$(id -u)" \
+            "$ARCH_IMAGE" bash /downstream/build-binary.sh
+
+      - name: Download the existing binary release
+        if: ${{ steps.plan.outputs.needs_validation == 'true' && steps.plan.outputs.build_binary == 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$WORK/artifacts"
+          asset="${{ steps.plan.outputs.asset }}"
+          gh release download "${{ steps.plan.outputs.release_tag }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$WORK/artifacts" \
+            --pattern "$asset" \
+            --pattern "$asset.sha256"
+
+      - name: Render the binary recipe from the verified archive
+        if: ${{ steps.plan.outputs.needs_validation == 'true' }}
+        run: |
+          set -Eeuo pipefail
+          asset="${{ steps.plan.outputs.asset }}"
+          (cd "$WORK/artifacts" && sha256sum -c "$asset.sha256")
+          sha256="$(sha256sum "$WORK/artifacts/$asset" | awk '{print $1}')"
+          if [[ -n "${{ steps.plan.outputs.bin_release_sha256 }}" && "$sha256" != "${{ steps.plan.outputs.bin_release_sha256 }}" ]]; then
+            echo '::error title=Binary release mismatch::The published archive does not match its published checksum. Refusing to reuse it.'
+            exit 1
+          fi
+          mkdir -p "$WORK/bin-aur"
+          python3 "$TOOLS/release.py" render \
+            --templates "$WORK/templates.json" --state "$WORK/plan.json" --package bin \
+            --out "$WORK/bin-aur" --checksum "$sha256"
+
+      - name: Validate the binary package
+        if: ${{ steps.plan.outputs.needs_validation == 'true' }}
+        run: |
+          set -Eeuo pipefail
+          docker run --rm --shm-size=2g \
+            --volume "$WORK:$WORK" \
+            --volume "$TOOLS:/downstream:ro" \
+            --env PKG_DIR="$WORK/bin-aur" \
+            --env KIND=bin \
+            --env SRCDEST="$WORK/artifacts" \
+            --env HOST_UID="$(id -u)" \
+            "$ARCH_IMAGE" bash /downstream/check-package.sh
+
+      - name: Create the immutable binary release
+        if: ${{ steps.plan.outputs.needs_validation == 'true' && steps.plan.outputs.build_binary == 'true' && steps.plan.outputs.dry_run == 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.plan.outputs.upstream_tag }}
+          UPSTREAM_SHA: ${{ steps.plan.outputs.upstream_sha }}
+          DOWNSTREAM_SHA: ${{ steps.plan.outputs.published_downstream_sha }}
+          PATCH_SHA: ${{ steps.plan.outputs.patch_sha }}
+          PKGVER: ${{ steps.plan.outputs.pkgver }}
+          PKGREL: ${{ steps.plan.outputs.pkgrel }}
+          ASSET: ${{ steps.plan.outputs.asset }}
+        run: |
+          set -Eeuo pipefail
+          asset="${{ steps.plan.outputs.asset }}"
+          (cd "$WORK/artifacts" && sha256sum -c "$asset.sha256")
+
+          python3 - "$WORK/build-info.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          info = {
+              "upstream_repository": os.environ["UPSTREAM_REPOSITORY"],
+              "upstream_tag": os.environ["UPSTREAM_TAG"],
+              "upstream_commit": os.environ["UPSTREAM_SHA"],
+              "downstream_commit": os.environ["DOWNSTREAM_SHA"],
+              "downstream_patch_tag": os.environ["PATCH_TAG"],
+              "downstream_patch_commit": os.environ["PATCH_SHA"],
+              "package_version": os.environ["PKGVER"],
+              "package_release": os.environ["PKGREL"],
+              "asset": os.environ["ASSET"],
+              "unofficial": True,
+          }
+          with open(sys.argv[1], "w") as output:
+              json.dump(info, output, indent=2, sort_keys=True)
+              output.write("\n")
+          PY
+
+          cat > "$WORK/release-notes.md" <<EOF
+          Unofficial downstream build of Umbriel ${UPSTREAM_TAG} for Arch Linux.
+
+          | Field | Value |
+          | --- | --- |
+          | Upstream | ${UPSTREAM_REPOSITORY} ${UPSTREAM_TAG} (\`${UPSTREAM_SHA}\`) |
+          | Downstream commit | \`${DOWNSTREAM_SHA}\` |
+          | Downstream patch | ${PATCH_TAG} (\`${PATCH_SHA}\`) |
+          | Package | ${PKGVER}-${PKGREL} (x86_64) |
+
+          Built on Arch Linux from the exact downstream commit above. The archive
+          installs the standard Umbriel executables, session files, resources and
+          documentation. It is not an official upstream or Arch Linux artifact.
+          EOF
+
+          gh release create "${{ steps.plan.outputs.release_tag }}" \
+            "$WORK/artifacts/$asset" \
+            "$WORK/artifacts/$asset.sha256" \
+            "$WORK/build-info.json" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Umbriel ${UPSTREAM_TAG} - input mapping (unofficial Arch binary, ${PKGVER}-${PKGREL})" \
+            --notes-file "$WORK/release-notes.md" \
+            --target "${{ steps.plan.outputs.published_downstream_sha }}" \
+            --latest=false
+
+      - name: Publish the validated AUR packages
+        if: ${{ steps.plan.outputs.needs_validation == 'true' && steps.plan.outputs.dry_run == 'false' && (steps.plan.outputs.publish_source_aur == 'true' || steps.plan.outputs.publish_bin_aur == 'true') }}
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -Eeuo pipefail
+          : "${AUR_SSH_PRIVATE_KEY:?Missing repository secret AUR_SSH_PRIVATE_KEY}"
+
+          key="$RUNNER_TEMP/aur-key"
+          known="$RUNNER_TEMP/aur-known-hosts"
+          trap 'rm -f "$key" "$known"' EXIT
+          umask 077
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$key"
+          chmod 600 "$key"
+          ssh-keyscan -t ed25519 aur.archlinux.org 2>/dev/null > "$known"
+          fingerprint="$(ssh-keygen -lf "$known" -E sha256 | awk 'NR == 1 {print $2}')"
+          if [[ "$fingerprint" != 'SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4' ]]; then
+            echo "::error title=Unexpected AUR host key::${fingerprint}"
+            exit 1
+          fi
+          export GIT_SSH_COMMAND="ssh -i $key -o UserKnownHostsFile=$known -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          publish() {
+            local package="$1" recipe="$2" repository="$3" dir="$4"
+            python3 "$TOOLS/release.py" aur-publish \
+              --state "$WORK/plan.json" \
+              --package "$package" \
+              --recipe "$recipe" \
+              --srcinfo "$recipe/.SRCINFO" \
+              --aur-url "ssh://aur@aur.archlinux.org/${repository}.git" \
+              --aur-dir "$dir"
+          }
+
+          if [[ "${{ steps.plan.outputs.publish_source_aur }}" == true ]]; then
+            publish source "$WORK/source-aur" "$SOURCE_PACKAGE" "$RUNNER_TEMP/aur-source"
+          fi
+          if [[ "${{ steps.plan.outputs.publish_bin_aur }}" == true ]]; then
+            publish bin "$WORK/bin-aur" "$BIN_PACKAGE" "$RUNNER_TEMP/aur-bin"
+          fi
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo '## Downstream input-mapping release'
+            echo
+            echo "- Upstream: ${{ steps.plan.outputs.upstream_tag }} (${{ steps.plan.outputs.upstream_sha }})"
+            echo "- Downstream patch: ${{ steps.plan.outputs.patch_tag }} (${{ steps.plan.outputs.patch_sha }})"
+            echo "- Candidate commit: ${{ steps.plan.outputs.candidate_sha }}"
+            echo "- Published downstream commit: ${{ steps.plan.outputs.published_downstream_sha }}"
+            echo "- Branch update required: ${{ steps.plan.outputs.branch_needs_update }}"
+            echo "- Package: ${{ steps.plan.outputs.pkgver }}-${{ steps.plan.outputs.pkgrel }}"
+            echo "- Source AUR current: ${{ steps.plan.outputs.source_aur_matches }}"
+            echo "- Binary release present: ${{ steps.plan.outputs.bin_release_exists }}"
+            echo "- Binary AUR current: ${{ steps.plan.outputs.bin_aur_matches }}"
+            echo "- Nothing to do: ${{ steps.plan.outputs.nothing_to_do }}"
+            echo "- Dry run: ${{ steps.plan.outputs.dry_run }}"
+          } >> "$GITHUB_STEP_SUMMARY"
